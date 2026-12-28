@@ -1,9 +1,15 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import Header from "./components/Header";
 import StudentForm from "./components/StudentForm";
 import SearchBar from "./components/SearchBar";
 import StudentList from "./components/StudentList";
 import StudentModal from "./components/StudentModal";
+import {
+  getStudents,
+  createStudent,
+  updateStudent,
+  deleteStudent,
+} from "./api/studentsApi";
 import "./App.css";
 
 const DEPARTMENTS = ["AI & DS", "CSE", "IT", "ECE", "EEE", "MECH"];
@@ -21,11 +27,40 @@ const formatDateTime = (date = new Date()) => {
   return `${year}-${month}-${day} ${time}`;
 };
 
+const parseYearValue = (value) => {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return Math.trunc(value);
+  }
+  const match = String(value ?? "").match(/\d+/);
+  if (!match) return "";
+  const num = Number(match[0]);
+  return Number.isFinite(num) && num > 0 ? Math.trunc(num) : "";
+};
+
+const normalizeStudent = (raw) => ({
+  id: raw.id,
+  rollNo: raw.rollNo ?? raw.roll_no ?? "",
+  fullName: raw.fullName ?? raw.name ?? "",
+  email: raw.email ?? "",
+  phone: raw.phone ?? "",
+  department: raw.department ?? "",
+  year: raw.year ?? "",
+  registeredAt: raw.registeredAt ?? raw.registered_at ?? raw.created_at ?? "",
+});
+
+const toApiPayload = (studentData) => ({
+  name: String(studentData.fullName ?? studentData.name ?? "").trim(),
+  email: String(studentData.email ?? "").trim(),
+  department: String(studentData.department ?? "").trim(),
+  year: parseYearValue(studentData.year),
+  ...(studentData.rollNo ? { roll_no: String(studentData.rollNo).trim() } : {}),
+  ...(studentData.phone ? { phone: String(studentData.phone).trim() } : {}),
+});
+
 function App() {
-  const [students, setStudents] = useState(() => {
-    const saved = localStorage.getItem("codomax_students");
-    return saved ? JSON.parse(saved) : [];
-  });
+  const [students, setStudents] = useState([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [errorMessage, setErrorMessage] = useState("");
 
   const [searchQuery, setSearchQuery] = useState("");
   const [departmentFilter, setDepartmentFilter] = useState("ALL");
@@ -38,51 +73,91 @@ function App() {
   const [viewingStudent, setViewingStudent] = useState(null);
   const [toastMessage, setToastMessage] = useState("");
 
-  useEffect(() => {
-    localStorage.setItem("codomax_students", JSON.stringify(students));
-  }, [students]);
-
-  const showToast = (msg) => {
+  const showToast = useCallback((msg) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(""), 3000);
-  };
+  }, []);
 
-  const handleSaveStudent = (studentData) => {
-    const timestamp = formatDateTime();
+  const fetchStudents = useCallback(async () => {
+    setIsLoading(true);
+    setErrorMessage("");
+    try {
+      const data = await getStudents();
+      const list = Array.isArray(data) ? data : data.students || data.data || [];
+      setStudents(list.map(normalizeStudent));
+    } catch (err) {
+      setErrorMessage(err.message || "Could not load students from API.");
+    } finally {
+      setIsLoading(false);
+    }
+  }, []);
 
-    if (editingStudent) {
-      setStudents((prev) =>
-        prev.map((s) =>
-          s.id === editingStudent.id
-            ? {
-                ...studentData,
-                id: editingStudent.id,
-                registeredAt: s.registeredAt || timestamp,
-              }
-            : s
-        )
-      );
-      setEditingStudent(null);
-      showToast("Student record updated successfully!");
-    } else {
-      const newStudent = {
-        ...studentData,
-        id: Date.now(),
-        registeredAt: timestamp,
-      };
-      setStudents((prev) => [newStudent, ...prev]);
-      showToast("Student registered successfully!");
+  useEffect(() => {
+    fetchStudents();
+  }, [fetchStudents]);
+
+  const handleSaveStudent = async (studentData) => {
+    const payload = toApiPayload(studentData);
+    if (!payload.name || !payload.email || !payload.department || !payload.year) {
+      const msg = "Please enter valid name, email, department, and year (1-4).";
+      setErrorMessage(msg);
+      showToast(msg);
+      return;
+    }
+
+    try {
+      setErrorMessage("");
+      if (editingStudent) {
+        const updated = await updateStudent(editingStudent.id, payload);
+        const normalized = normalizeStudent({
+          ...studentData,
+          ...updated,
+          id: updated?.id ?? editingStudent.id,
+        });
+        setStudents((prev) =>
+          prev.map((s) => (s.id === editingStudent.id ? normalized : s))
+        );
+        setEditingStudent(null);
+        showToast("Student record updated in database!");
+      } else {
+        const created = await createStudent(payload);
+        const normalized = normalizeStudent({
+          ...studentData,
+          ...created,
+          id: created?.id ?? created?.insertId ?? Date.now(),
+        });
+        setStudents((prev) => [normalized, ...prev]);
+        showToast("Student registered in database!");
+      }
+      await fetchStudents();
+    } catch (err) {
+      const message = err.message || "Failed to save student record.";
+      setErrorMessage(message);
+      showToast(message);
     }
   };
 
-  const handleDeleteStudent = (id) => {
+  const handleDeleteStudent = async (id) => {
     const target = students.find((s) => s.id === id);
-    if (window.confirm(`Remove ${target?.fullName || "this student"} from records?`)) {
+    if (!window.confirm(`Remove ${target?.fullName || "this student"} from records?`)) {
+      return;
+    }
+
+    try {
+      setErrorMessage("");
+      await deleteStudent(id);
       setStudents((prev) => prev.filter((s) => s.id !== id));
       if (editingStudent?.id === id) {
         setEditingStudent(null);
       }
-      showToast("Student record deleted.");
+      if (viewingStudent?.id === id) {
+        setViewingStudent(null);
+      }
+      showToast("Student record deleted from database.");
+    } catch (err) {
+      const message = err.message || "Failed to delete student record.";
+      setErrorMessage(message);
+      showToast(message);
     }
   };
 
@@ -98,6 +173,30 @@ function App() {
       direction: prev.key === key && prev.direction === "asc" ? "desc" : "asc",
     }));
   };
+
+  const filteredAndSortedStudents = students
+    .filter((student) => {
+      const query = searchQuery.toLowerCase().trim();
+      const matchesSearch =
+        String(student.fullName).toLowerCase().includes(query) ||
+        String(student.rollNo).toLowerCase().includes(query) ||
+        String(student.email).toLowerCase().includes(query);
+
+      const matchesDept =
+        departmentFilter === "ALL" || student.department === departmentFilter;
+
+      const matchesYear =
+        yearFilter === "ALL" || String(student.year) === String(yearFilter);
+
+      return matchesSearch && matchesDept && matchesYear;
+    })
+    .sort((a, b) => {
+      const valA = String(a[sortConfig.key] || "").toLowerCase();
+      const valB = String(b[sortConfig.key] || "").toLowerCase();
+      if (valA < valB) return sortConfig.direction === "asc" ? -1 : 1;
+      if (valA > valB) return sortConfig.direction === "asc" ? 1 : -1;
+      return 0;
+    });
 
   const handleExportCSV = () => {
     if (filteredAndSortedStudents.length === 0) {
@@ -145,31 +244,9 @@ function App() {
     showToast("Exported student records with date & time to CSV!");
   };
 
-  const filteredAndSortedStudents = students
-    .filter((student) => {
-      const query = searchQuery.toLowerCase().trim();
-      const matchesSearch =
-        student.fullName.toLowerCase().includes(query) ||
-        student.rollNo.toLowerCase().includes(query) ||
-        student.email.toLowerCase().includes(query);
-
-      const matchesDept =
-        departmentFilter === "ALL" || student.department === departmentFilter;
-
-      const matchesYear =
-        yearFilter === "ALL" || student.year === yearFilter;
-
-      return matchesSearch && matchesDept && matchesYear;
-    })
-    .sort((a, b) => {
-      const valA = String(a[sortConfig.key] || "").toLowerCase();
-      const valB = String(b[sortConfig.key] || "").toLowerCase();
-      if (valA < valB) return sortConfig.direction === "asc" ? -1 : 1;
-      if (valA > valB) return sortConfig.direction === "asc" ? 1 : -1;
-      return 0;
-    });
-
-  const uniqueDepartments = new Set(students.map((s) => s.department)).size;
+  const uniqueDepartments = new Set(
+    students.map((s) => s.department).filter(Boolean)
+  ).size;
 
   const departmentCounts = DEPARTMENTS.reduce((acc, dept) => {
     acc[dept] = students.filter((s) => s.department === dept).length;
@@ -184,6 +261,14 @@ function App() {
       />
 
       {toastMessage && <div className="toast-banner">{toastMessage}</div>}
+      {errorMessage && (
+        <div className="toast-banner" role="alert">
+          {errorMessage}{" "}
+          <button type="button" onClick={fetchStudents}>
+            Retry
+          </button>
+        </div>
+      )}
 
       <main className="main-grid">
         <StudentForm
@@ -224,6 +309,14 @@ function App() {
                 <button
                   type="button"
                   className="btn-secondary-sm"
+                  onClick={fetchStudents}
+                  disabled={isLoading}
+                >
+                  {isLoading ? "Loading..." : "Refresh"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary-sm"
                   onClick={handleExportCSV}
                 >
                   Export CSV
@@ -242,15 +335,19 @@ function App() {
               resultCount={filteredAndSortedStudents.length}
             />
 
-            <StudentList
-              students={filteredAndSortedStudents}
-              onViewStudent={(student) => setViewingStudent(student)}
-              onEditStudent={(student) => setEditingStudent(student)}
-              onDeleteStudent={handleDeleteStudent}
-              editingId={editingStudent?.id}
-              sortConfig={sortConfig}
-              onSortChange={handleSortChange}
-            />
+            {isLoading && students.length === 0 ? (
+              <p>Loading students from database...</p>
+            ) : (
+              <StudentList
+                students={filteredAndSortedStudents}
+                onViewStudent={(student) => setViewingStudent(student)}
+                onEditStudent={(student) => setEditingStudent(student)}
+                onDeleteStudent={handleDeleteStudent}
+                editingId={editingStudent?.id}
+                sortConfig={sortConfig}
+                onSortChange={handleSortChange}
+              />
+            )}
           </section>
         </div>
       </main>
